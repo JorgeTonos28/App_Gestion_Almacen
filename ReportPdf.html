@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { font-family: Arial, sans-serif; color: #101c2c; margin: 28px; }
+    header { display: flex; align-items: center; justify-content: space-between; border-bottom: 2px solid #003366; padding-bottom: 12px; margin-bottom: 18px; }
+    header img { max-height: 64px; max-width: 180px; }
+    h1 { color: #003366; font-size: 20px; margin: 0; }
+    p { margin: 4px 0; color: #43474f; font-size: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 10px; }
+    th { background: #eff4ff; color: #001e40; border: 1px solid #a7bbd8; text-align: left; padding: 7px; }
+    td { border: 1px solid #d2dceb; padding: 6px; }
+    footer { margin-top: 28px; border-top: 1px solid #d2dceb; padding-top: 12px; display: flex; justify-content: space-between; align-items: end; }
+    footer img { height: auto; max-height: 54px; object-fit: contain; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <? if (app.logoDataUrl) { ?><img src="<?!= app.logoDataUrl ?>" alt="Logo"><? } ?>
+    </div>
+    <div>
+      <h1><?= report.title ?></h1>
+      <p>Generado: <?= report.generatedAt ?></p>
+      <p><?= app.name ?> · Versión <?= app.version ?></p>
+    </div>
+  </header>
+
+  <table>
+    <thead>
+      <tr>
+        <? report.columns.forEach(function(column) { ?>
+          <th><?= column ?></th>
+        <? }); ?>
+      </tr>
+    </thead>
+    <tbody>
+      <? report.rows.forEach(function(row) { ?>
+        <tr>
+          <? row.forEach(function(cell) { ?>
+            <td><?= cell ?></td>
+          <? }); ?>
+        </tr>
+      <? }); ?>
+    </tbody>
+  </table>
+
+  <footer>
+    <span>Dirección de innovación · &copy; <?= app.currentYear ?></span>
+    <div>
+      <? if (app.signatureDataUrl) { ?><img src="<?!= app.signatureDataUrl ?>" alt="Firma" style="width:<?= app.signatureSizePx ?>px;"><? } ?>
+    </div>
+  </footer>
+</body>
+</html>

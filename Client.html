@@ -1,0 +1,1174 @@
+<script>
+(function() {
+  'use strict';
+
+  var state = {
+    view: 'dashboard',
+    boot: null,
+    catalogs: { items: [], users: [], departments: [], regionalDirections: [], functionalDirections: [] },
+    cache: {},
+    currentRows: [],
+    detailItemId: null,
+    report: null
+  };
+  var LOCAL_PAGE_SIZE = 25;
+  var CLIENT_CACHE_LIMIT = 1000;
+
+  var Busy = {
+    count: 0,
+    show: function(text) {
+      this.count += 1;
+      document.getElementById('busyText').textContent = text || 'Procesando...';
+      document.getElementById('busyOverlay').hidden = false;
+    },
+    hide: function() {
+      this.count = Math.max(0, this.count - 1);
+      if (!this.count) document.getElementById('busyOverlay').hidden = true;
+    },
+    reset: function() {
+      this.count = 0;
+      document.getElementById('busyOverlay').hidden = true;
+    }
+  };
+
+  function api(fn, payload, options) {
+    options = options || {};
+    if (!options.silent) Busy.show(options.message);
+    return new Promise(function(resolve, reject) {
+      var runner = google.script.run
+        .withSuccessHandler(function(response) {
+          if (!options.silent) Busy.hide();
+          if (!response || !response.ok) {
+            modal(response && response.message ? response.message : 'No se pudo completar la operación.', 'Error');
+            reject(response);
+            return;
+          }
+          resolve(response.data);
+        })
+        .withFailureHandler(function(error) {
+          if (!options.silent) Busy.hide();
+          modal(error && error.message ? error.message : String(error), 'Error');
+          reject(error);
+        });
+      if (payload === undefined) runner[fn]();
+      else runner[fn](payload);
+    });
+  }
+
+  function $(id) { return document.getElementById(id); }
+  function esc(value) {
+    return String(value === null || value === undefined ? '' : value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+  function number(value) { return Number(value || 0).toLocaleString('es-DO', { maximumFractionDigits: 2 }); }
+  function dateTime(value) {
+    if (!value) return 'N/D';
+    var date = new Date(String(value).replace(' ', 'T'));
+    if (isNaN(date.getTime())) return esc(value);
+    return date.toLocaleString('es-DO', { dateStyle: 'medium', timeStyle: 'short' });
+  }
+  function todayDate() { return new Date().toISOString().slice(0, 10); }
+  function monthStart() {
+    var d = new Date();
+    return new Date(d.getFullYear(), d.getMonth(), 1).toISOString().slice(0, 10);
+  }
+  function lastMonthDate() {
+    var d = new Date();
+    d.setDate(d.getDate() - 30);
+    return d.toISOString().slice(0, 10);
+  }
+  function nowLocal() {
+    var d = new Date();
+    d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
+    return d.toISOString().slice(0, 16);
+  }
+  function statusChip(status, label) {
+    var cls = String(status || '').toLowerCase();
+    return '<span class="chip ' + esc(cls) + '">' + esc(label || status || 'N/D') + '</span>';
+  }
+  function setTitle(title, subtitle) {
+    $('pageTitle').textContent = title;
+    $('pageSubtitle').textContent = subtitle || '';
+  }
+  function setMain(html) { $('appMain').innerHTML = html; }
+
+  function modal(message, title, actions) {
+    $('modalTitle').textContent = title || 'Mensaje';
+    $('modalBody').innerHTML = typeof message === 'string' ? message : '';
+    $('modalActions').innerHTML = actions || '<button class="btn" type="button" data-close-modal>Aceptar</button>';
+    $('modalOverlay').hidden = false;
+  }
+  function closeModal() { $('modalOverlay').hidden = true; }
+  function confirmModal(message, onConfirm) {
+    modal('<p>' + esc(message) + '</p>', 'Confirmar', [
+      '<button class="btn secondary" type="button" data-close-modal>Cancelar</button>',
+      '<button class="btn danger" type="button" id="confirmAction">Confirmar</button>'
+    ].join(''));
+    $('confirmAction').addEventListener('click', function() {
+      closeModal();
+      onConfirm();
+    });
+  }
+
+  function renderNav() {
+    $('navMenu').innerHTML = state.boot.menu.map(function(item) {
+      return '<button class="nav-item ' + (state.view === item.id ? 'active' : '') + '" data-view="' + esc(item.id) + '">' +
+        '<span class="material-symbols-outlined">' + esc(item.icon) + '</span>' +
+        '<span>' + esc(item.label) + '</span>' +
+      '</button>';
+    }).join('');
+  }
+
+  function navigate(view, payload) {
+    state.view = view;
+    if (payload && payload.itemId) state.detailItemId = payload.itemId;
+    renderNav();
+    $('sidebar').classList.remove('open');
+    var handlers = {
+      dashboard: renderDashboard,
+      items: renderItems,
+      entries: renderEntries,
+      exits: renderExits,
+      users: renderUsers,
+      departments: renderDepartments,
+      regionalDirections: renderRegionalDirections,
+      functionalDirections: renderFunctionalDirections,
+      audit: renderAudit,
+      reports: renderReports,
+      detail: renderItemDetail
+    };
+    (handlers[view] || renderDashboard)();
+  }
+
+  function pagination(result, callbackName) {
+    if (!result || result.pages <= 1) return '';
+    return '<div class="pagination">' +
+      '<button class="btn secondary" data-page="' + Math.max(1, result.page - 1) + '" data-callback="' + callbackName + '" ' + (result.page <= 1 ? 'disabled' : '') + '>Anterior</button>' +
+      '<span>Página ' + result.page + ' de ' + result.pages + ' · ' + result.total + ' registros</span>' +
+      '<button class="btn secondary" data-page="' + Math.min(result.pages, result.page + 1) + '" data-callback="' + callbackName + '" ' + (result.page >= result.pages ? 'disabled' : '') + '>Siguiente</button>' +
+    '</div>';
+  }
+
+  function wirePagination(loadFn) {
+    document.querySelectorAll('[data-callback]').forEach(function(button) {
+      button.addEventListener('click', function() {
+        if (button.disabled) return;
+        loadFn(Number(button.dataset.page));
+      });
+    });
+  }
+
+  function debounce(fn, wait) {
+    var timer;
+    return function() {
+      var args = arguments;
+      clearTimeout(timer);
+      timer = setTimeout(function() { fn.apply(null, args); }, wait || 250);
+    };
+  }
+
+  function localPaginate(rows, page, pageSize) {
+    pageSize = pageSize || LOCAL_PAGE_SIZE;
+    page = Math.max(1, Number(page) || 1);
+    var total = rows.length;
+    var pages = Math.max(1, Math.ceil(total / pageSize));
+    page = Math.min(page, pages);
+    var start = (page - 1) * pageSize;
+    return {
+      data: rows.slice(start, start + pageSize),
+      page: page,
+      pageSize: pageSize,
+      total: total,
+      pages: pages
+    };
+  }
+
+  function clientMatches(row, query, fields) {
+    var q = normalizeClient(query);
+    if (!q) return true;
+    return fields.some(function(field) {
+      return normalizeClient(row[field]).indexOf(q) >= 0;
+    });
+  }
+
+  function clientMatchesAny(row, query) {
+    var q = normalizeClient(query);
+    if (!q) return true;
+    return Object.keys(row || {}).some(function(field) {
+      return normalizeClient(row[field]).indexOf(q) >= 0;
+    });
+  }
+
+  function renderDashboard() {
+    setTitle('Reporte Resumido de Inventario', 'Visión general del almacén central.');
+    api('apiGetDashboard', {}, { message: 'Cargando dashboard...' }).then(function(data) {
+      state.cache.dashboard = data;
+      var k = data.kpis;
+      setMain(
+        '<section class="grid kpi-grid">' +
+          kpi('inventory_2', k.totalItems, 'Total artículos') +
+          kpi('check_circle', k.inStock, 'Con existencia') +
+          kpi('warning', k.outOfStock, 'Agotados') +
+          kpi('priority_high', k.lowStock, 'Bajo stock') +
+          kpi('south_east', k.entriesMonth, 'Entradas del mes') +
+          kpi('north_west', k.exitsMonth, 'Salidas del mes') +
+        '</section>' +
+        '<section class="grid two-grid" style="margin-top:16px">' +
+          '<div class="card"><h2>Entradas vs Salidas</h2>' + movementChart(data.movementSeries) + '</div>' +
+          '<div class="card"><h2>Salidas por departamento</h2>' + departmentChart(data.exitsByDepartment) + '</div>' +
+        '</section>' +
+        '<section class="card" style="margin-top:16px">' +
+          '<div class="toolbar">' +
+            '<div class="grow"><label>Buscar artículo</label><input id="dashSearch" placeholder="Nombre, código o categoría"></div>' +
+          '</div>' +
+          '<div class="tabs" id="dashTabs">' +
+            '<button class="tab active" data-status="todos">Todos</button>' +
+            '<button class="tab" data-status="disponible">Disponible</button>' +
+            '<button class="tab" data-status="bajo_stock">Bajo stock</button>' +
+            '<button class="tab" data-status="agotado">Agotado</button>' +
+          '</div>' +
+          '<div id="dashTable"></div>' +
+        '</section>'
+      );
+      var filter = { query: '', status: 'todos' };
+      function paint() {
+        var q = filter.query.toLowerCase();
+        var rows = data.inventory.filter(function(row) {
+          var okStatus = filter.status === 'todos' || row.status === filter.status;
+          var okQuery = !q || [row.name, row.unit, row.code, row.category].join(' ').toLowerCase().indexOf(q) >= 0;
+          return okStatus && okQuery;
+        });
+        $('dashTable').innerHTML = inventoryTable(rows);
+        document.querySelectorAll('[data-detail-id]').forEach(function(button) {
+          button.addEventListener('click', function() { navigate('detail', { itemId: button.dataset.detailId }); });
+        });
+      }
+      $('dashSearch').addEventListener('input', function(e) { filter.query = e.target.value; paint(); });
+      document.querySelectorAll('#dashTabs .tab').forEach(function(tab) {
+        tab.addEventListener('click', function() {
+          document.querySelectorAll('#dashTabs .tab').forEach(function(t) { t.classList.remove('active'); });
+          tab.classList.add('active');
+          filter.status = tab.dataset.status;
+          paint();
+        });
+      });
+      paint();
+    });
+  }
+
+  function kpi(icon, value, label) {
+    return '<div class="card kpi"><span class="material-symbols-outlined">' + icon + '</span><div><strong>' + number(value) + '</strong><span>' + esc(label) + '</span></div></div>';
+  }
+
+  function movementChart(series) {
+    if (!series || !series.length) return '<p class="empty">Sin movimientos recientes.</p>';
+    var max = Math.max.apply(null, series.map(function(row) { return Math.max(row.entries, row.exits); })) || 1;
+    return series.map(function(row) {
+      return '<div class="chart-row"><span class="chart-label">' + esc(row.month) + '</span><div class="bar-track"><div class="bar" style="width:' + ((row.entries / max) * 100) + '%"></div></div><small>Ent. ' + number(row.entries) + '</small></div>' +
+        '<div class="chart-row"><span class="chart-label"></span><div class="bar-track"><div class="bar" style="background:#F37021;width:' + ((row.exits / max) * 100) + '%"></div></div><small>Sal. ' + number(row.exits) + '</small></div>';
+    }).join('');
+  }
+
+  function departmentChart(rows) {
+    if (!rows || !rows.length) return '<p class="empty">Sin salidas este mes.</p>';
+    var max = Math.max.apply(null, rows.map(function(row) { return row.quantity; })) || 1;
+    return rows.map(function(row) {
+      return '<div class="chart-row"><span class="chart-label">' + esc(row.department) + '</span><div class="bar-track"><div class="bar" style="width:' + ((row.quantity / max) * 100) + '%"></div></div><small>' + number(row.quantity) + '</small></div>';
+    }).join('');
+  }
+
+  function inventoryTable(rows) {
+    if (!rows.length) return '<div class="empty">No se encontraron artículos.</div>';
+    return '<div class="table-wrap"><table><thead><tr><th>Artículo</th><th>Unidad</th><th>Existencia</th><th>Estado</th><th>Último movimiento</th><th>Acción</th></tr></thead><tbody>' +
+      rows.map(function(row) {
+        var action = APP_CONTEXT.user.role === 'colaborador'
+          ? '<span class="chip pendiente">Consulta limitada</span>'
+          : '<button class="btn secondary" data-detail-id="' + esc(row.id) + '"><span class="material-symbols-outlined">visibility</span>Ver movimientos</button>';
+        return '<tr><td><strong>' + esc(row.name) + '</strong><br><small>' + esc(row.code || row.category || '') + '</small></td>' +
+          '<td>' + esc(row.unit) + '</td><td><strong>' + number(row.stock) + '</strong></td><td>' + statusChip(row.status, row.statusLabel) + '</td>' +
+          '<td>' + dateTime(row.last_movement_at) + '</td><td>' + action + '</td></tr>';
+      }).join('') + '</tbody></table></div>';
+  }
+
+  function renderItems(page) {
+    setTitle('Gestión de Artículos', 'Catálogo maestro de insumos del almacén.');
+    var query = $('itemSearch') ? $('itemSearch').value : (state.cache.itemQuery || '');
+    state.cache.itemQuery = query;
+    setMain(
+      '<section class="card"><div class="toolbar"><div class="grow"><label>Buscar</label><input id="itemSearch" value="' + esc(query) + '" placeholder="Artículo, código, unidad"></div>' +
+      '<button class="btn" id="newItem"><span class="material-symbols-outlined">add</span>Nuevo artículo</button></div>' +
+      '<div id="itemList"></div></section>'
+    );
+    $('itemSearch').addEventListener('input', function(event) {
+      state.cache.itemQuery = event.target.value;
+      paintItems(1);
+    });
+    $('newItem').addEventListener('click', function() { itemForm(); });
+    paintItems(page || 1);
+  }
+
+  function paintItems(page) {
+    var query = $('itemSearch') ? $('itemSearch').value : (state.cache.itemQuery || '');
+    state.cache.itemQuery = query;
+    var rows = (state.catalogs.items || []).filter(function(row) {
+      return clientMatches(row, query, ['name', 'unit', 'code', 'category']);
+    });
+    var result = localPaginate(rows, page || 1);
+    state.currentRows = result.data;
+    $('itemList').innerHTML =
+      '<div class="table-wrap"><table><thead><tr><th>Nombre</th><th>Unidad</th><th>Existencia</th><th>Estado</th><th>Último movimiento</th><th>Acciones</th></tr></thead><tbody>' +
+      (result.data.length ? result.data.map(function(row) {
+        return '<tr><td><strong>' + esc(row.name) + '</strong><br><small>' + esc(row.code || row.category || '') + '</small></td><td>' + esc(row.unit) + '</td><td>' + number(row.stock) + '</td><td>' + statusChip(row.status, row.statusLabel) + '</td><td>' + dateTime(row.last_movement_at) + '</td><td><button class="icon-button" data-edit-item="' + esc(row.id) + '"><span class="material-symbols-outlined">edit</span></button></td></tr>';
+      }).join('') : '<tr><td colspan="6" class="empty">No hay artículos registrados.</td></tr>') +
+      '</tbody></table></div>' + pagination(result, 'items');
+    document.querySelectorAll('[data-edit-item]').forEach(function(btn) {
+      btn.addEventListener('click', function() {
+        var item = (state.catalogs.items || []).filter(function(row) { return String(row.id) === String(btn.dataset.editItem); })[0];
+        itemForm(item);
+      });
+    });
+    wirePagination(paintItems);
+  }
+
+  function itemForm(item) {
+    item = item || {};
+    modal(
+      '<form id="itemForm" class="grid form-grid">' +
+        hidden('id', item.id) +
+        field('name', 'Nombre del artículo *', item.name, 'text', true) +
+        field('unit', 'Unidad de medida *', item.unit, 'text', true) +
+        field('stock_min', 'Stock mínimo', item.stock_min, 'number') +
+        field('code', 'Código interno', item.code, 'text') +
+        field('category', 'Categoría', item.category, 'text') +
+        '<div style="grid-column:1/-1">' + textarea('notes', 'Observaciones', item.notes) + '</div>' +
+      '</form>',
+      item.id ? 'Editar artículo' : 'Nuevo artículo',
+      '<button class="btn secondary" data-close-modal>Cancelar</button><button class="btn" id="saveItem">Guardar</button>'
+    );
+    $('saveItem').addEventListener('click', function() {
+      var payload = formData('itemForm');
+      closeModal();
+      api('apiSaveItem', payload, { message: 'Guardando artículo...' }).then(function() {
+        refreshCatalogs().then(function() { renderItems(1); });
+      });
+    });
+  }
+
+  function renderEntries(page) {
+    setTitle('Entradas de Inventario', 'Registre y consulte ingresos de materiales.');
+    renderMovementView('entry', page || 1);
+  }
+
+  function renderExits(page) {
+    setTitle('Salidas de Inventario', 'Registre y consulte despachos de materiales.');
+    renderMovementView('exit', page || 1);
+  }
+
+  function collectFilters(prefix) {
+    return {
+      query: $(prefix + 'Query') ? $(prefix + 'Query').value : '',
+      start_date: $(prefix + 'Start') ? $(prefix + 'Start').value : monthStart(),
+      end_date: $(prefix + 'End') ? $(prefix + 'End').value : todayDate()
+    };
+  }
+
+  function clientStatusLabel(status) {
+    if (status === 'agotado') return 'Agotado';
+    if (status === 'bajo_stock') return 'Bajo stock';
+    if (status === 'disponible') return 'Disponible';
+    return status || 'N/D';
+  }
+
+  function applyBalanceToCatalog(balance) {
+    if (!balance || !balance.item_id) return;
+    (state.catalogs.items || []).forEach(function(item) {
+      if (String(item.id) !== String(balance.item_id)) return;
+      item.stock = Number(balance.stock || 0);
+      item.total_entries = Number(balance.total_entries || 0);
+      item.total_exits = Number(balance.total_exits || 0);
+      item.status = balance.status || item.status;
+      item.statusLabel = clientStatusLabel(item.status);
+      item.last_movement_at = balance.last_movement_at || item.last_movement_at;
+    });
+  }
+
+  function clientDateInRange(value, start, end) {
+    if (!value) return false;
+    var date = new Date(String(value).replace(' ', 'T'));
+    if (isNaN(date.getTime())) return false;
+    if (start) {
+      var startDate = new Date(String(start).slice(0, 10) + 'T00:00:00');
+      if (date < startDate) return false;
+    }
+    if (end) {
+      var endDate = new Date(String(end).slice(0, 10) + 'T23:59:59');
+      if (date > endDate) return false;
+    }
+    return true;
+  }
+
+  function upsertMovementCache(type, row) {
+    var meta = movementMeta(type);
+    var cache = state.cache[meta.prefix + 'Cache'];
+    if (!cache || !row) return;
+    var filters = collectFilters(meta.prefix);
+    var dateField = type === 'entry' ? 'entry_date' : 'exit_date';
+    if (!clientDateInRange(row[dateField] || row.created_at, filters.start_date, filters.end_date)) return;
+    cache.rows = [row].concat(cache.rows.filter(function(existing) {
+      return String(existing.id) !== String(row.id);
+    })).sort(function(a, b) {
+      return new Date(String(b[dateField] || b.created_at).replace(' ', 'T')) - new Date(String(a[dateField] || a.created_at).replace(' ', 'T'));
+    }).slice(0, cache.limit || CLIENT_CACHE_LIMIT);
+    cache.total += 1;
+  }
+
+  function handleSavedMovement(type, result) {
+    applyBalanceToCatalog(result && result.balance);
+    state.cache.auditCache = null;
+    upsertMovementCache(type, result && (type === 'entry' ? result.entry : result.exit));
+    if (state.view === 'detail') {
+      renderItemDetail();
+      return;
+    }
+    if ((type === 'entry' && state.view === 'entries') || (type === 'exit' && state.view === 'exits')) {
+      paintMovementList(type, 1);
+    }
+  }
+
+  function movementMeta(type) {
+    return type === 'entry' ? {
+      type: 'entry',
+      prefix: 'entry',
+      api: 'apiListEntries',
+      newLabel: 'Nueva entrada',
+      headers: ['Artículo', 'Cantidad', 'Orden de compra', 'Fecha', 'Registrado por', 'Acciones'],
+      fields: ['item_name', 'purchase_order_number', 'user_name'],
+      row: function(row) {
+        return '<tr><td><strong>' + esc(row.item_name) + '</strong><br><small>' + esc(row.unit) + '</small></td><td>' + number(row.quantity) + '</td><td>' + esc(row.purchase_order_number || '') + '</td><td>' + dateTime(row.entry_date) + '</td><td>' + esc(row.user_name) + '</td><td><button class="icon-button" data-void-entry="' + esc(row.id) + '"><span class="material-symbols-outlined">block</span></button></td></tr>';
+      }
+    } : {
+      type: 'exit',
+      prefix: 'exit',
+      api: 'apiListExits',
+      newLabel: 'Nueva salida',
+      headers: ['Artículo', 'Cantidad', 'Recibido por', 'Departamento', 'Despachado por', 'Fecha', 'Observación', 'Acciones'],
+      fields: ['item_name', 'receiver_name', 'creator_name', 'department_name', 'observation'],
+      row: function(row) {
+        return '<tr><td><strong>' + esc(row.item_name) + '</strong><br><small>' + esc(row.unit) + '</small></td><td>' + number(row.quantity) + '</td><td>' + esc(row.receiver_name) + '</td><td>' + esc(row.department_name) + '</td><td>' + esc(row.creator_name) + '</td><td>' + dateTime(row.exit_date) + '</td><td>' + esc(row.observation || '') + '</td><td><button class="icon-button" data-void-exit="' + esc(row.id) + '"><span class="material-symbols-outlined">block</span></button></td></tr>';
+      }
+    };
+  }
+
+  function movementCacheKey(filters) {
+    return [filters.start_date || '', filters.end_date || ''].join('|');
+  }
+
+  function renderMovementView(type, page, force) {
+    var meta = movementMeta(type);
+    var filters = collectFilters(meta.prefix);
+    var key = movementCacheKey(filters);
+    var cacheKey = meta.prefix + 'Cache';
+    var cached = state.cache[cacheKey];
+
+    if (!force && cached && cached.key === key) {
+      setMain(movementListShell(meta, filters));
+      wireMovementList(type);
+      paintMovementList(type, page || 1);
+      return;
+    }
+
+    api(meta.api, {
+      start_date: filters.start_date,
+      end_date: filters.end_date,
+      client_cache: true
+    }, { message: 'Cargando registros...' }).then(function(result) {
+      state.cache[cacheKey] = {
+        key: key,
+        rows: result.data || [],
+        total: result.total || 0,
+        capped: !!result.capped,
+        limit: result.limit || CLIENT_CACHE_LIMIT
+      };
+      setMain(movementListShell(meta, filters));
+      wireMovementList(type);
+      paintMovementList(type, page || 1);
+    });
+  }
+
+  function movementListShell(meta, filters) {
+    var prefix = meta.prefix;
+    return '<section class="card"><div class="toolbar">' +
+      '<div><label>Desde</label><input id="' + prefix + 'Start" type="date" value="' + esc(filters.start_date) + '"></div>' +
+      '<div><label>Hasta</label><input id="' + prefix + 'End" type="date" value="' + esc(filters.end_date) + '"></div>' +
+      '<div class="grow"><label>Buscar</label><input id="' + prefix + 'Query" value="' + esc(filters.query) + '" placeholder="Artículo, usuario o documento"></div>' +
+      '<button class="btn secondary" id="' + prefix + 'Filter"><span class="material-symbols-outlined">filter_list</span>Filtrar</button>' +
+      '<button class="btn" id="' + prefix + 'New"><span class="material-symbols-outlined">add</span>' + esc(meta.newLabel) + '</button>' +
+    '</div><div id="' + prefix + 'List"></div></section>';
+  }
+
+  function paintMovementList(type, page) {
+    var meta = movementMeta(type);
+    var prefix = meta.prefix;
+    var cache = state.cache[prefix + 'Cache'] || { rows: [], total: 0 };
+    var query = $(prefix + 'Query') ? $(prefix + 'Query').value : '';
+    var rows = cache.rows.filter(function(row) {
+      return clientMatches(row, query, meta.fields);
+    });
+    var result = localPaginate(rows, page || 1);
+    state.currentRows = result.data;
+    var note = cache.capped
+      ? '<p class="empty">Filtro local sobre los primeros ' + number(cache.limit) + ' registros del rango. Use fechas más específicas para ampliar precisión.</p>'
+      : '';
+    $(prefix + 'List').innerHTML = note + '<div class="table-wrap"><table><thead><tr>' + meta.headers.map(function(header) {
+      return '<th>' + esc(header) + '</th>';
+    }).join('') + '</tr></thead><tbody>' +
+      (result.data.length ? result.data.map(meta.row).join('') : '<tr><td colspan="' + meta.headers.length + '" class="empty">No hay registros para mostrar.</td></tr>') +
+      '</tbody></table></div>' + pagination(result, prefix);
+    document.querySelectorAll('[data-void-' + type + ']').forEach(function(btn) {
+      btn.addEventListener('click', function() {
+        var id = btn.dataset['void' + (type === 'entry' ? 'Entry' : 'Exit')];
+        voidReasonModal(type, id, function() { renderMovementView(type, 1, true); });
+      });
+    });
+    wirePagination(function(nextPage) { paintMovementList(type, nextPage); });
+  }
+
+  function wireMovementList(type) {
+    var prefix = type === 'entry' ? 'entry' : 'exit';
+    $(prefix + 'Filter').addEventListener('click', function() { renderMovementView(type, 1, true); });
+    $(prefix + 'Query').addEventListener('input', function() { paintMovementList(type, 1); });
+    $(prefix + 'New').addEventListener('click', function() { movementForm(type); });
+  }
+
+  function voidReasonModal(type, id, loader) {
+    modal(
+      '<p>Se anulará el movimiento y se ajustará el balance del artículo. Esta acción quedará registrada en auditoría.</p>' +
+      '<label for="voidReason">Razón de anulación *</label><textarea id="voidReason" rows="3" placeholder="Explique por qué se anula este movimiento"></textarea>',
+      'Anular movimiento',
+      '<button class="btn secondary" data-close-modal>Cancelar</button><button class="btn danger" id="confirmVoid">Anular</button>'
+    );
+    $('confirmVoid').addEventListener('click', function() {
+      var reason = $('voidReason').value.trim();
+      if (!reason) {
+        modal('Debe indicar una razón para anular.', 'Validación');
+        return;
+      }
+      closeModal();
+      api('apiVoidMovement', { type: type, id: id, reason: reason }, { message: 'Anulando movimiento...' }).then(function(result) {
+        applyBalanceToCatalog(result && result.balance);
+        state.cache.auditCache = null;
+        loader(1);
+      });
+    });
+  }
+
+  function movementForm(type, fixedItem) {
+    var items = state.catalogs.items.filter(function(item) { return type === 'entry' || Number(item.stock) > 0 || String(item.id) === String(fixedItem && fixedItem.id); });
+    var users = state.catalogs.users;
+    var title = type === 'entry' ? 'Registrar entrada' : 'Registrar salida';
+    var fixedCatalogItem = fixedItem ? state.catalogs.items.filter(function(item) { return String(item.id) === String(fixedItem.id); })[0] : null;
+    modal(
+      '<form id="movementForm" class="grid form-grid">' +
+        autocompleteHtml('item_id', 'Artículo *', fixedCatalogItem ? fixedCatalogItem.id : '', fixedCatalogItem ? fixedCatalogItem.name : '', 'Escriba parte del nombre o código del artículo') +
+        field('quantity', 'Cantidad *', '', 'number', true) +
+        (type === 'entry' ? field('purchase_order_number', 'Orden de compra', '', 'text') : autocompleteHtml('receiver_id', 'Recibido por *', '', '', 'Escriba el nombre o correo del receptor')) +
+        field(type === 'entry' ? 'entry_date' : 'exit_date', 'Fecha y hora *', nowLocal(), 'datetime-local', true) +
+        (type === 'exit' ? '<div style="grid-column:1/-1">' + textarea('observation', 'Observación', '') + '</div>' : '') +
+        (type === 'exit' ? '<div style="grid-column:1/-1"><button class="btn secondary" type="button" id="toggleQuickReceiver"><span class="material-symbols-outlined">person_add</span>Agregar receptor rápido</button></div>' + quickReceiverHtml() : '') +
+      '</form>',
+      title,
+      '<button class="btn secondary" data-close-modal>Cancelar</button><button class="btn" id="saveMovement">Guardar</button>'
+    );
+    wireAutocomplete({
+      name: 'item_id',
+      rows: items,
+      label: function(item) { return item.name; },
+      meta: function(item) { return (item.code ? item.code + ' · ' : '') + number(item.stock) + ' ' + item.unit + ' en stock'; },
+      disabled: !!fixedCatalogItem
+    });
+    if (type === 'exit') {
+      wireAutocomplete({
+        name: 'receiver_id',
+        rows: users,
+        label: function(user) { return user.name; },
+        meta: function(user) { return (user.email || '') + (user.department_id ? ' · Depto. ' + user.department_id : ''); }
+      });
+    }
+    if (type === 'exit') wireQuickReceiver();
+    $('saveMovement').addEventListener('click', function() {
+      var payload = formData('movementForm');
+      if (!payload.item_id) {
+        modal('Debe seleccionar un artículo de la lista.', 'Validación');
+        return;
+      }
+      if (type === 'exit' && !payload.receiver_id && !(payload.quick_name && payload.quick_lastname)) {
+        modal('Debe seleccionar quién recibe de la lista o crear un receptor rápido.', 'Validación');
+        return;
+      }
+      var selectedItem = state.catalogs.items.filter(function(item) { return String(item.id) === String(payload.item_id); })[0];
+      if (type === 'exit' && selectedItem && Number(payload.quantity) > Number(selectedItem.stock)) {
+        modal('La cantidad solicitada excede el stock disponible (' + number(selectedItem.stock) + ').', 'Validación');
+        return;
+      }
+      var create = function() {
+        api(type === 'entry' ? 'apiCreateEntry' : 'apiCreateExit', payload, { message: 'Guardando movimiento...' }).then(function(result) {
+          handleSavedMovement(type, result);
+        });
+      };
+      closeModal();
+      if (type === 'exit' && payload.quick_name && payload.quick_lastname) {
+        api('apiQuickCreateReceiver', {
+          name: payload.quick_name,
+          lastname: payload.quick_lastname,
+          email: payload.quick_email,
+          department_id: payload.quick_department_id
+        }, { message: 'Creando receptor...' }).then(function(user) {
+          state.catalogs.users.push(user);
+          payload.receiver_id = user.id;
+          create();
+        });
+      } else {
+        create();
+      }
+    });
+  }
+
+  function quickReceiverHtml() {
+    return '<div id="quickReceiverPanel" class="quick-section" style="grid-column:1/-1" hidden><strong>Agregar receptor rápido</strong><div class="grid form-grid" style="margin-top:10px">' +
+      field('quick_name', 'Nombre', '', 'text') +
+      field('quick_lastname', 'Apellido', '', 'text') +
+      field('quick_email', 'Correo sugerido', '', 'email') +
+      '<div><label>Departamento</label><select name="quick_department_id"><option value="">Seleccione</option>' + options(state.catalogs.departments, 'id', function(d) { return d.name; }) + '</select></div>' +
+    '</div></div>';
+  }
+
+  function wireQuickReceiver() {
+    var form = $('movementForm');
+    var toggle = $('toggleQuickReceiver');
+    var panel = $('quickReceiverPanel');
+    if (toggle && panel) {
+      toggle.addEventListener('click', function() {
+        panel.hidden = !panel.hidden;
+        toggle.innerHTML = panel.hidden
+          ? '<span class="material-symbols-outlined">person_add</span>Agregar receptor rápido'
+          : '<span class="material-symbols-outlined">person_remove</span>Ocultar receptor rápido';
+      });
+    }
+    function updateEmail() {
+      var name = form.quick_name.value.trim();
+      var lastname = form.quick_lastname.value.trim().replace(/\s+/g, '');
+      if (name && lastname && !form.quick_email.dataset.touched) {
+        form.quick_email.value = (name.charAt(0) + lastname + '@infotep.gob.do').toLowerCase();
+      }
+    }
+    form.quick_name.addEventListener('input', updateEmail);
+    form.quick_lastname.addEventListener('input', updateEmail);
+    form.quick_email.addEventListener('input', function() { form.quick_email.dataset.touched = '1'; });
+  }
+
+  function renderItemDetail() {
+    var itemId = state.detailItemId;
+    setTitle('Detalle de Movimientos', 'Trazabilidad por artículo.');
+    api('apiGetItemDetails', { item_id: itemId, start_date: monthStart(), end_date: todayDate() }, { message: 'Cargando detalle...' }).then(function(data) {
+      var item = data.item;
+      var balance = data.balance || {};
+      setMain('<section class="card">' +
+        '<div class="toolbar"><button class="btn secondary" id="backDashboard"><span class="material-symbols-outlined">arrow_back</span>Volver</button>' +
+        '<button class="btn" id="detailEntry"><span class="material-symbols-outlined">add</span>Registrar entrada</button>' +
+        '<button class="btn accent" id="detailExit"><span class="material-symbols-outlined">remove</span>Registrar salida</button></div>' +
+        '<h2>' + esc(item.name) + '</h2><p>' + esc(item.unit) + ' · Stock actual: <strong>' + number(balance.stock) + '</strong></p>' +
+        '<section class="grid kpi-grid" style="margin-top:16px">' +
+          kpi('trending_up', data.totals.entries, 'Entradas del período') +
+          kpi('trending_down', data.totals.exits, 'Salidas del período') +
+          kpi('account_balance_wallet', balance.stock || 0, 'Balance actual') +
+        '</section></section>' +
+        '<section class="grid two-grid" style="margin-top:16px">' +
+          movementDetailTable('Entradas', data.entries, ['Fecha', 'Cantidad', 'Orden', 'Usuario'], function(row) { return [dateTime(row.entry_date), number(row.quantity), esc(row.purchase_order_number), esc(row.user_name)]; }) +
+          movementDetailTable('Salidas', data.exits, ['Fecha', 'Cantidad', 'Recibe', 'Departamento', 'Observación'], function(row) { return [dateTime(row.exit_date), number(row.quantity), esc(row.receiver_name), esc(row.department_name), esc(row.observation || '')]; }) +
+        '</section>');
+      $('backDashboard').addEventListener('click', function() { navigate('dashboard'); });
+      $('detailEntry').addEventListener('click', function() { movementForm('entry', { id: item.id }); });
+      $('detailExit').addEventListener('click', function() { movementForm('exit', { id: item.id }); });
+    });
+  }
+
+  function movementDetailTable(title, rows, headers, mapper) {
+    return '<div class="card"><h2>' + esc(title) + '</h2><div class="table-wrap"><table><thead><tr>' + headers.map(function(h) { return '<th>' + esc(h) + '</th>'; }).join('') + '</tr></thead><tbody>' +
+      (rows.length ? rows.map(function(row) { return '<tr>' + mapper(row).map(function(cell) { return '<td>' + cell + '</td>'; }).join('') + '</tr>'; }).join('') : '<tr><td colspan="' + headers.length + '" class="empty">Sin registros.</td></tr>') +
+      '</tbody></table></div></div>';
+  }
+
+  function renderUsers(page) {
+    setTitle('Usuarios y Colaboradores', 'Gestión de usuarios operativos y roles.');
+    listGeneric({
+      api: 'apiListUsers',
+      page: page,
+      queryId: 'userQuery',
+      title: 'Nuevo usuario',
+      buttonId: 'newUser',
+      headers: ['Nombre', 'Email', 'Rol', 'Departamento', 'Estado', 'Acciones'],
+      row: function(row) {
+        return '<td><strong>' + esc(row.name) + '</strong></td><td>' + esc(row.email) + '</td><td>' + esc(row.roleLabel) + '</td><td>' + esc(row.department_name) + '</td><td>' + statusChip(row.status.toLowerCase(), row.status) + '</td><td><button class="icon-button" data-edit-user="' + esc(row.id) + '"><span class="material-symbols-outlined">edit</span></button></td>';
+      },
+      after: function() {
+        $('newUser').addEventListener('click', function() { userForm(); });
+        document.querySelectorAll('[data-edit-user]').forEach(function(btn) {
+          btn.addEventListener('click', function() {
+            userForm(state.currentRows.filter(function(row) { return String(row.id) === String(btn.dataset.editUser); })[0]);
+          });
+        });
+      }
+    });
+  }
+
+  function userForm(user) {
+    user = user || {};
+    modal('<form id="userForm" class="grid form-grid">' + hidden('id', user.id) +
+      field('name', 'Nombre completo *', user.name, 'text', true) +
+      field('email', 'Correo institucional *', user.email, 'email', true) +
+      '<div><label>Rol *</label><select name="role" required>' + roleOptions(user.role) + '</select></div>' +
+      '<div><label>Departamento</label><select name="department_id"><option value="">Ninguno</option>' + options(state.catalogs.departments, 'id', function(d) { return d.name; }, user.department_id) + '</select></div>' +
+      '<div><label>Estado</label><select name="status"><option value="ACTIVO">Activo</option><option value="INACTIVO">Inactivo</option><option value="PENDIENTE">Pendiente</option></select></div>' +
+    '</form>', user.id ? 'Editar usuario' : 'Nuevo usuario', '<button class="btn secondary" data-close-modal>Cancelar</button><button class="btn" id="saveUser">Guardar</button>');
+    if (user.status) $('userForm').status.value = user.status;
+    $('saveUser').addEventListener('click', function() {
+      var payload = formData('userForm');
+      closeModal();
+      api('apiSaveUser', payload, { message: 'Guardando usuario...' }).then(function() {
+        refreshCatalogs().then(function() { renderUsers(1); });
+      });
+    });
+  }
+
+  function renderDepartments(page) {
+    setTitle('Departamentos', 'Estructura organizacional del almacén.');
+    listGeneric({
+      api: 'apiListDepartments',
+      page: page,
+      queryId: 'deptQuery',
+      title: 'Nuevo departamento',
+      buttonId: 'newDept',
+      headers: ['Nombre', 'Dirección funcional', 'Dirección regional', 'Padre', 'Usuarios', 'Acciones'],
+      row: function(row) {
+        return '<td><strong>' + esc(row.name) + '</strong></td><td>' + esc(row.functional_direction_name) + '</td><td>' + esc(row.regional_direction_name) + '</td><td>' + esc(row.parent_department_name || '') + '</td><td>' + number(row.user_count) + '</td><td><button class="icon-button" data-edit-dept="' + esc(row.id) + '"><span class="material-symbols-outlined">edit</span></button></td>';
+      },
+      after: function() {
+        $('newDept').addEventListener('click', function() { departmentForm(); });
+        document.querySelectorAll('[data-edit-dept]').forEach(function(btn) {
+          btn.addEventListener('click', function() {
+            departmentForm(state.currentRows.filter(function(row) { return String(row.id) === String(btn.dataset.editDept); })[0]);
+          });
+        });
+      }
+    });
+  }
+
+  function departmentForm(dept) {
+    dept = dept || {};
+    modal('<form id="deptForm" class="grid form-grid">' + hidden('id', dept.id) +
+      field('name', 'Nombre *', dept.name, 'text', true) +
+      '<div><label>Dirección regional *</label><select name="regional_direction_id" required>' + options(state.catalogs.regionalDirections, 'id', function(r) { return r.code + ' · ' + r.name; }, dept.regional_direction_id) + '</select></div>' +
+      '<div><label>Dirección funcional *</label><select name="functional_direction_id" required>' + options(state.catalogs.functionalDirections, 'id', function(f) { return f.name; }, dept.functional_direction_id) + '</select></div>' +
+      '<div><label>Departamento padre</label><select name="parent_department_id"><option value="">Ninguno</option>' + options(state.catalogs.departments.filter(function(d) { return String(d.id) !== String(dept.id || ''); }), 'id', function(d) { return d.name; }, dept.parent_department_id) + '</select></div>' +
+    '</form>', dept.id ? 'Editar departamento' : 'Nuevo departamento', '<button class="btn secondary" data-close-modal>Cancelar</button><button class="btn" id="saveDept">Guardar</button>');
+    $('saveDept').addEventListener('click', function() {
+      var payload = formData('deptForm');
+      closeModal();
+      api('apiSaveDepartment', payload, { message: 'Guardando departamento...' }).then(function() {
+        refreshCatalogs().then(function() { renderDepartments(1); });
+      });
+    });
+  }
+
+  function renderRegionalDirections(page) {
+    setTitle('Direcciones regionales', 'Catálogo de regionales institucionales.');
+    renderSimpleCatalog('apiListRegionalDirections', 'apiSaveRegionalDirection', page, 'Nueva dirección regional', ['Código', 'Nombre', 'Estado', 'Acciones'], true);
+  }
+
+  function renderFunctionalDirections(page) {
+    setTitle('Direcciones funcionales', 'Catálogo de direcciones funcionales.');
+    renderSimpleCatalog('apiListFunctionalDirections', 'apiSaveFunctionalDirection', page, 'Nueva dirección funcional', ['Nombre', 'Estado', 'Acciones'], false);
+  }
+
+  function renderSimpleCatalog(listApi, saveApi, page, title, headers, hasCode) {
+    listGeneric({
+      api: listApi,
+      page: page,
+      queryId: 'simpleQuery',
+      title: title,
+      buttonId: 'newSimple',
+      headers: headers,
+      row: function(row) {
+        return (hasCode ? '<td>' + esc(row.code) + '</td>' : '') +
+          '<td><strong>' + esc(row.name) + '</strong></td><td>' + statusChip(String(row.status).toLowerCase(), row.status) + '</td><td><button class="icon-button" data-edit-simple="' + esc(row.id) + '"><span class="material-symbols-outlined">edit</span></button></td>';
+      },
+      after: function() {
+        $('newSimple').addEventListener('click', function() { simpleForm(saveApi, hasCode); });
+        document.querySelectorAll('[data-edit-simple]').forEach(function(btn) {
+          btn.addEventListener('click', function() {
+            simpleForm(saveApi, hasCode, state.currentRows.filter(function(row) { return String(row.id) === String(btn.dataset.editSimple); })[0]);
+          });
+        });
+      }
+    });
+  }
+
+  function simpleForm(saveApi, hasCode, row) {
+    row = row || {};
+    modal('<form id="simpleForm" class="grid form-grid">' + hidden('id', row.id) +
+      (hasCode ? field('code', 'Código *', row.code, 'text', true) : '') +
+      field('name', 'Nombre *', row.name, 'text', true) +
+      '<div><label>Estado</label><select name="status"><option value="ACTIVO">Activo</option><option value="INACTIVO">Inactivo</option></select></div></form>',
+      row.id ? 'Editar registro' : 'Nuevo registro',
+      '<button class="btn secondary" data-close-modal>Cancelar</button><button class="btn" id="saveSimple">Guardar</button>');
+    if (row.status) $('simpleForm').status.value = row.status;
+    $('saveSimple').addEventListener('click', function() {
+      var payload = formData('simpleForm');
+      closeModal();
+      api(saveApi, payload, { message: 'Guardando catálogo...' }).then(function() {
+        refreshCatalogs().then(function() {
+          state.view === 'regionalDirections' ? renderRegionalDirections(1) : renderFunctionalDirections(1);
+        });
+      });
+    });
+  }
+
+  function renderAudit(page) {
+    setTitle('Historial de Auditoría', 'Registro de acciones críticas del sistema.');
+    var filters = {
+      query: $('auditQuery') ? $('auditQuery').value : (state.cache.auditQuery || ''),
+      start_date: $('auditStart') ? $('auditStart').value : lastMonthDate(),
+      end_date: $('auditEnd') ? $('auditEnd').value : todayDate()
+    };
+    var key = movementCacheKey(filters);
+    var cached = state.cache.auditCache;
+
+    if (cached && cached.key === key) {
+      setMain(auditShell(filters));
+      wireAudit();
+      paintAudit(page || 1);
+      return;
+    }
+
+    api('apiListAudit', {
+      start_date: filters.start_date,
+      end_date: filters.end_date,
+      client_cache: true
+    }, { message: 'Cargando auditoría...' }).then(function(result) {
+      state.cache.auditCache = {
+        key: key,
+        rows: result.data || [],
+        total: result.total || 0,
+        capped: !!result.capped,
+        limit: result.limit || CLIENT_CACHE_LIMIT
+      };
+      setMain('<section class="card"><div class="toolbar">' +
+        '<div><label>Desde</label><input id="auditStart" type="date" value="' + esc(filters.start_date) + '"></div>' +
+        '<div><label>Hasta</label><input id="auditEnd" type="date" value="' + esc(filters.end_date) + '"></div>' +
+        '<div class="grow"><label>Buscar</label><input id="auditQuery" value="' + esc(filters.query) + '" placeholder="Usuario, acción, módulo o descripción"></div>' +
+        '<button class="btn secondary" id="auditFilter"><span class="material-symbols-outlined">filter_list</span>Filtrar</button></div>' +
+        '<div id="auditList"></div></section>');
+      wireAudit();
+      paintAudit(page || 1);
+    });
+  }
+
+  function auditShell(filters) {
+    return '<section class="card"><div class="toolbar">' +
+      '<div><label>Desde</label><input id="auditStart" type="date" value="' + esc(filters.start_date) + '"></div>' +
+      '<div><label>Hasta</label><input id="auditEnd" type="date" value="' + esc(filters.end_date) + '"></div>' +
+      '<div class="grow"><label>Buscar</label><input id="auditQuery" value="' + esc(filters.query) + '" placeholder="Usuario, acción, módulo o descripción"></div>' +
+      '<button class="btn secondary" id="auditFilter"><span class="material-symbols-outlined">filter_list</span>Filtrar</button></div>' +
+      '<div id="auditList"></div></section>';
+  }
+
+  function wireAudit() {
+    $('auditFilter').addEventListener('click', function() {
+      state.cache.auditCache = null;
+      renderAudit(1);
+    });
+    $('auditQuery').addEventListener('input', function(event) {
+      state.cache.auditQuery = event.target.value;
+      paintAudit(1);
+    });
+  }
+
+  function paintAudit(page) {
+    var cache = state.cache.auditCache || { rows: [] };
+    var query = $('auditQuery') ? $('auditQuery').value : (state.cache.auditQuery || '');
+    state.cache.auditQuery = query;
+    var rows = cache.rows.filter(function(row) {
+      return clientMatches(row, query, ['description', 'actor_email', 'model', 'action']);
+    });
+    var result = localPaginate(rows, page || 1);
+    var note = cache.capped
+      ? '<p class="empty">Filtro local sobre los primeros ' + number(cache.limit) + ' registros del rango. Use fechas más específicas para ampliar precisión.</p>'
+      : '';
+    $('auditList').innerHTML = note + '<div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Usuario</th><th>Acción</th><th>Módulo</th><th>Registro</th><th>Descripción</th></tr></thead><tbody>' +
+      (result.data.length ? result.data.map(function(row) {
+        return '<tr><td>' + dateTime(row.created_at) + '</td><td>' + esc(row.actor_email || row.user_id) + '</td><td>' + esc(row.action) + '</td><td>' + esc(row.model) + '</td><td>' + esc(row.model_id) + '</td><td>' + esc(row.description) + '</td></tr>';
+      }).join('') : '<tr><td colspan="6" class="empty">Sin registros de auditoría.</td></tr>') +
+      '</tbody></table></div>' + pagination(result, 'audit');
+    wirePagination(paintAudit);
+  }
+
+  function renderReports() {
+    setTitle('Módulo de Reportes', 'Genere reportes institucionales de inventario.');
+    setMain('<section class="card"><div class="grid form-grid">' +
+      '<div><label>Tipo de reporte</label><select id="reportType"><option value="currentStock">Existencia actual</option><option value="entriesByDate">Entradas por fecha</option><option value="exitsByDate">Salidas por fecha</option><option value="byDepartment">Por departamento</option><option value="byReceiver">Por usuario receptor</option><option value="byItem">Por artículo</option></select></div>' +
+      field('reportStart', 'Fecha inicio', monthStart(), 'date') +
+      field('reportEnd', 'Fecha fin', todayDate(), 'date') +
+      '<div><label>Departamento</label><select id="reportDepartment"><option value="">Todos</option>' + options(state.catalogs.departments, 'id', function(d) { return d.name; }) + '</select></div>' +
+      '<div><label>Artículo</label><select id="reportItem"><option value="">Seleccione</option>' + options(state.catalogs.items, 'id', function(i) { return i.name; }) + '</select></div>' +
+      '<div><label>Búsqueda</label><input id="reportQuery" placeholder="Texto libre"></div>' +
+      '</div><div class="toolbar" style="margin-top:16px"><button class="btn" id="generateReport"><span class="material-symbols-outlined">analytics</span>Generar reporte</button><button class="btn secondary" id="exportCsv" disabled><span class="material-symbols-outlined">table_view</span>Exportar CSV</button><button class="btn accent" id="exportPdf" disabled><span class="material-symbols-outlined">picture_as_pdf</span>Exportar PDF</button></div><div id="reportOutput"></div></section>');
+    $('generateReport').addEventListener('click', generateReport);
+    $('exportCsv').addEventListener('click', exportCsv);
+    $('exportPdf').addEventListener('click', exportPdf);
+  }
+
+  function generateReport() {
+    var payload = reportPayload();
+    if (payload.type === 'byItem' && !payload.item_id) {
+      modal('Debe seleccionar un artículo para este tipo de reporte.', 'Validación');
+      return;
+    }
+    api('apiGenerateReport', payload, { message: 'Generando reporte...' }).then(function(report) {
+      state.report = report;
+      $('exportCsv').disabled = false;
+      $('exportPdf').disabled = false;
+      $('reportOutput').innerHTML = '<h2 style="margin-top:16px">' + esc(report.title) + '</h2>' + reportTable(report);
+    });
+  }
+
+  function reportPayload() {
+    return {
+      type: $('reportType').value,
+      start_date: $('reportStart').value,
+      end_date: $('reportEnd').value,
+      department_id: $('reportDepartment').value,
+      item_id: $('reportItem').value,
+      query: $('reportQuery').value
+    };
+  }
+
+  function reportTable(report) {
+    return '<div class="table-wrap"><table><thead><tr>' + report.columns.map(function(c) { return '<th>' + esc(c) + '</th>'; }).join('') + '</tr></thead><tbody>' +
+      (report.rows.length ? report.rows.map(function(row) { return '<tr>' + row.map(function(cell) { return '<td>' + esc(cell) + '</td>'; }).join('') + '</tr>'; }).join('') : '<tr><td colspan="' + report.columns.length + '" class="empty">Sin resultados.</td></tr>') +
+      '</tbody></table></div>';
+  }
+
+  function exportCsv() {
+    if (!state.report) return;
+    var lines = [state.report.columns].concat(state.report.rows).map(function(row) {
+      return row.map(function(cell) { return '"' + String(cell || '').replace(/"/g, '""') + '"'; }).join(',');
+    }).join('\r\n');
+    var blob = new Blob([lines], { type: 'text/csv;charset=utf-8' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = state.report.title + '.csv';
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function exportPdf() {
+    api('apiExportReportPdf', reportPayload(), { message: 'Creando PDF...' }).then(function(file) {
+      modal('<p>PDF generado correctamente.</p><p><a class="btn" href="' + esc(file.url) + '" target="_blank" rel="noopener">Abrir PDF</a></p>', 'Reporte PDF');
+    });
+  }
+
+  function listGeneric(config) {
+    var cacheKey = config.queryId + 'Rows';
+    var queryKey = config.queryId + 'Text';
+    var query = $(config.queryId) ? $(config.queryId).value : (state.cache[queryKey] || '');
+    api(config.api, { query: '', client_cache: true }).then(function(result) {
+      state.cache[cacheKey] = result.data || [];
+      state.cache[queryKey] = query;
+      paintGeneric(config, config.page || 1, false);
+    });
+  }
+
+  function paintGeneric(config, page, focusInput) {
+    var cacheKey = config.queryId + 'Rows';
+    var queryKey = config.queryId + 'Text';
+    var query = $(config.queryId) ? $(config.queryId).value : (state.cache[queryKey] || '');
+    state.cache[queryKey] = query;
+    var rows = (state.cache[cacheKey] || []).filter(function(row) {
+      return clientMatchesAny(row, query);
+    });
+    var result = localPaginate(rows, page || 1);
+    state.currentRows = result.data;
+    setMain('<section class="card"><div class="toolbar"><div class="grow"><label>Buscar</label><input id="' + config.queryId + '" value="' + esc(query) + '" placeholder="Buscar"></div><button class="btn secondary" id="genericFilter">Filtrar</button><button class="btn" id="' + config.buttonId + '"><span class="material-symbols-outlined">add</span>' + esc(config.title) + '</button></div>' +
+      '<div class="table-wrap"><table><thead><tr>' + config.headers.map(function(h) { return '<th>' + esc(h) + '</th>'; }).join('') + '</tr></thead><tbody>' +
+      (result.data.length ? result.data.map(function(row) { return '<tr>' + config.row(row) + '</tr>'; }).join('') : '<tr><td colspan="' + config.headers.length + '" class="empty">Sin registros.</td></tr>') +
+      '</tbody></table></div>' + pagination(result, 'generic') + '</section>');
+    $('genericFilter').addEventListener('click', function() { listGeneric(config); });
+    $(config.queryId).addEventListener('input', function() { paintGeneric(config, 1, true); });
+    config.after();
+    wirePagination(function(nextPage) { paintGeneric(config, nextPage, false); });
+    if (focusInput && $(config.queryId)) {
+      $(config.queryId).focus();
+      $(config.queryId).setSelectionRange($(config.queryId).value.length, $(config.queryId).value.length);
+    }
+  }
+
+  function navigatePage(page) {
+    var map = {
+      users: renderUsers,
+      departments: renderDepartments,
+      regionalDirections: renderRegionalDirections,
+      functionalDirections: renderFunctionalDirections
+    };
+    (map[state.view] || renderUsers)(page);
+  }
+
+  function normalizeClient(value) {
+    return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+  }
+
+  function autocompleteHtml(name, label, value, display, placeholder) {
+    return '<div class="autocomplete" data-ac="' + esc(name) + '">' +
+      '<label>' + esc(label) + '</label>' +
+      '<input id="' + esc(name) + '_search" autocomplete="off" value="' + esc(display || '') + '" placeholder="' + esc(placeholder || 'Buscar') + '">' +
+      '<input type="hidden" name="' + esc(name) + '" value="' + esc(value || '') + '">' +
+      '<div id="' + esc(name) + '_suggestions" class="autocomplete-list" role="listbox" hidden></div>' +
+      '<small id="' + esc(name) + '_hint" class="autocomplete-hint"></small>' +
+    '</div>';
+  }
+
+  function wireAutocomplete(config) {
+    var input = $(config.name + '_search');
+    var panel = $(config.name + '_suggestions');
+    var hint = $(config.name + '_hint');
+    var form = $('movementForm');
+    var hidden = form.elements[config.name];
+    var rows = config.rows || [];
+    if (hidden.value) input.dataset.selectedLabel = input.value;
+
+    if (config.disabled) {
+      input.disabled = true;
+      input.classList.add('readonly-input');
+      var selected = rows.filter(function(row) { return String(row.id) === String(hidden.value); })[0];
+      if (selected && hint) hint.textContent = config.meta ? config.meta(selected) : '';
+      return;
+    }
+
+    function paint() {
+      var term = normalizeClient(input.value);
+      if (!hidden.value || input.dataset.selectedLabel !== input.value) hidden.value = '';
+      if (term.length < 1) {
+        panel.hidden = true;
+        panel.innerHTML = '';
+        hint.textContent = '';
+        return;
+      }
+      var matches = rows.filter(function(row) {
+        var haystack = [config.label(row), config.meta ? config.meta(row) : '', row.email || '', row.code || '', row.category || ''].join(' ');
+        return normalizeClient(haystack).indexOf(term) >= 0;
+      }).slice(0, 12);
+
+      if (!matches.length) {
+        panel.innerHTML = '<div class="autocomplete-empty">Sin coincidencias.</div>';
+        panel.hidden = false;
+        hint.textContent = '';
+        return;
+      }
+
+      panel.innerHTML = matches.map(function(row) {
+        return '<button type="button" class="autocomplete-option" data-ac-value="' + esc(row.id) + '">' +
+          '<strong>' + esc(config.label(row)) + '</strong>' +
+          '<small>' + esc(config.meta ? config.meta(row) : '') + '</small>' +
+        '</button>';
+      }).join('');
+      panel.hidden = false;
+      panel.querySelectorAll('[data-ac-value]').forEach(function(button) {
+        button.addEventListener('mousedown', function(event) {
+          event.preventDefault();
+          var selected = rows.filter(function(row) { return String(row.id) === String(button.dataset.acValue); })[0];
+          hidden.value = selected.id;
+          input.value = config.label(selected);
+          input.dataset.selectedLabel = input.value;
+          hint.textContent = config.meta ? config.meta(selected) : '';
+          panel.hidden = true;
+        });
+      });
+    }
+
+    input.addEventListener('input', paint);
+    input.addEventListener('focus', paint);
+    input.addEventListener('blur', function() {
+      setTimeout(function() { panel.hidden = true; }, 180);
+    });
+  }
+
+  function field(name, label, value, type, required) {
+    return '<div><label for="' + esc(name) + '">' + esc(label) + '</label><input id="' + esc(name) + '" name="' + esc(name) + '" type="' + (type || 'text') + '" value="' + esc(value || '') + '" ' + (required ? 'required' : '') + '></div>';
+  }
+  function hidden(name, value) { return '<input type="hidden" name="' + esc(name) + '" value="' + esc(value || '') + '">'; }
+  function textarea(name, label, value) { return '<label>' + esc(label) + '</label><textarea name="' + esc(name) + '" rows="3">' + esc(value || '') + '</textarea>'; }
+  function options(rows, valueKey, labelFn, selected) {
+    return rows.map(function(row) {
+      var value = row[valueKey];
+      return '<option value="' + esc(value) + '" ' + (String(value) === String(selected || '') ? 'selected' : '') + '>' + esc(labelFn(row)) + '</option>';
+    }).join('');
+  }
+  function roleOptions(selected) {
+    var roles = [
+      { value: 'administrador', label: 'Administrador' },
+      { value: 'encargado', label: 'Encargado' },
+      { value: 'auxiliar', label: 'Auxiliar' },
+      { value: 'colaborador', label: 'Colaborador' }
+    ];
+    return roles.map(function(role) {
+      return '<option value="' + role.value + '" ' + (role.value === selected ? 'selected' : '') + '>' + role.label + '</option>';
+    }).join('');
+  }
+  function formData(formId) {
+    var data = {};
+    Array.prototype.slice.call($(formId).elements).forEach(function(el) {
+      if (el.name) data[el.name] = el.value;
+    });
+    return data;
+  }
+
+  function refreshCatalogs() {
+    return api('apiGetCatalogs', undefined, { silent: true }).then(function(catalogs) {
+      state.catalogs = catalogs;
+      return catalogs;
+    });
+  }
+
+  function init() {
+    document.querySelectorAll('img[data-fallback-src]').forEach(function(image) {
+      image.addEventListener('error', function() {
+        var fallback = image.dataset.fallbackSrc;
+        if (fallback && image.src !== fallback) image.src = fallback;
+      });
+    });
+    document.addEventListener('click', function(event) {
+      if (event.target.closest('[data-close-modal]')) closeModal();
+      var nav = event.target.closest('[data-view]');
+      if (nav) navigate(nav.dataset.view);
+    });
+    $('menuButton').addEventListener('click', function() { $('sidebar').classList.toggle('open'); });
+
+    if (window.self !== window.top && window.innerWidth < 860) {
+      try { window.top.location = window.location.href; } catch (e) {}
+    }
+
+    api('apiBootstrap', undefined, { message: 'Preparando aplicación...' }).then(function(boot) {
+      state.boot = boot;
+      state.catalogs = boot.catalogs;
+      renderNav();
+      renderDashboard();
+    }).catch(Busy.reset);
+  }
+
+  window.addEventListener('load', init);
+})();
+</script>

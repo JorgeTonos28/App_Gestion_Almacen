@@ -1,0 +1,10 @@
+Legacy/
+docs/
+.clasp.json
+.clasprc.json
+node_modules/
+.env
+.DS_Store
+Thumbs.db
+*.log
+*.tmp

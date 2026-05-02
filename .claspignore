@@ -1,0 +1,13 @@
+Legacy/**
+docs/**
+node_modules/**
+.git/**
+.gitignore
+.clasp.json
+.clasp.example.json
+README.md
+AGENTS.md
+*.md
+*.pdf
+*.docx
+*.sql
